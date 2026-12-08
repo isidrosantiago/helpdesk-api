@@ -8,14 +8,10 @@ context: |
   Schema: Hibernate ddl-auto from JPA entities; no migration tool (no Flyway/Liquibase)
   i18n: en and es via MessageSource bundles
   Testing: JUnit 6 with Spring Boot test slices and Testcontainers
+  Implementation (apply): follow .claude/skills/spring-boot/SKILL.md; strict TDD (write a failing test first, then the minimal code to pass, then refactor); run `./mvnw test` after each task and never mark a task done while tests fail. Test layers: unit and integration; no e2e.
+  Verification: `./mvnw test` must pass and `./mvnw clean verify` must succeed.
+  Archive: warn before merging destructive deltas.
 
-testing:
-  test_command: "mvn test"
-  strict_tdd: true
-  test_layers:
-    unit: true
-    integration: true
-    e2e: false
 
 rules:
   proposal:
@@ -29,13 +25,3 @@ rules:
   tasks:
     - Group by phase, use hierarchical numbering
     - Keep tasks completable in one session
-  apply:
-    guidelines:
-      - Follow .claude/skills/spring-boot/SKILL.md
-    tdd: true
-    test_command: "mvn test"
-  verify:
-    test_command: "mvn test"
-    build_command: "mvn clean verify"
-  archive:
-    - Warn before merging destructive deltas
