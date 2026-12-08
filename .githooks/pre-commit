@@ -1,0 +1,25 @@
+#!/bin/sh
+# Formats staged Java files with Spotless (google-java-format) and re-stages them.
+# Partially staged files are refused so unstaged changes never sneak into a commit.
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.java')
+[ -z "$staged" ] && exit 0
+
+partial=$(git diff --name-only -- $staged)
+if [ -n "$partial" ]; then
+  echo "pre-commit: these Java files have unstaged changes. Stage or stash them first:"
+  echo "$partial" | sed 's/^/  /'
+  exit 1
+fi
+
+root=$(git rev-parse --show-toplevel)
+# Spotless matches absolute paths (backslashes on Windows), so '.' stands in for any separator.
+files_regex=$(echo "$staged" | sed 's/[.]/[.]/g; s|/|.|g; s/^/.*/; s/$/$/' | paste -sd ',' -)
+
+echo "pre-commit: formatting $(echo "$staged" | wc -l | tr -d ' ') Java file(s) with Spotless..."
+if ! "$root/mvnw" -q spotless:apply -DspotlessFiles="$files_regex"; then
+  echo "pre-commit: Spotless failed. Fix the errors above, or bypass with git commit --no-verify."
+  exit 1
+fi
+
+echo "$staged" | xargs git add --

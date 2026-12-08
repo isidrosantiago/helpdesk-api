@@ -1,0 +1,41 @@
+schema: spec-driven
+
+context: |
+  Helpdesk REST API.
+  Tech stack: Java 17, Spring Boot 4.2.x, Maven, Spring Web (@RestController, JSON only, no server-side views), Spring Data JPA, Spring Security, Bean Validation, Lombok
+  Database: PostgreSQL (runtime and tests, via Testcontainers)
+  Architecture: Controller -> Service -> Manager -> Repository (see .claude/skills/spring-boot/SKILL.md)
+  Schema: Hibernate ddl-auto from JPA entities; no migration tool (no Flyway/Liquibase)
+  i18n: en and es via MessageSource bundles
+  Testing: JUnit 6 with Spring Boot test slices and Testcontainers
+
+testing:
+  test_command: "mvn test"
+  strict_tdd: true
+  test_layers:
+    unit: true
+    integration: true
+    e2e: false
+
+rules:
+  proposal:
+    - Include a rollback plan for risky changes, especially schema changes
+  specs:
+    - Use Given/When/Then for scenarios
+    - Use RFC 2119 keywords (MUST, SHALL, SHOULD, MAY)
+  design:
+    - Include sequence diagrams for complex flows
+    - Document architecture decisions with rationale
+  tasks:
+    - Group by phase, use hierarchical numbering
+    - Keep tasks completable in one session
+  apply:
+    guidelines:
+      - Follow .claude/skills/spring-boot/SKILL.md
+    tdd: true
+    test_command: "mvn test"
+  verify:
+    test_command: "mvn test"
+    build_command: "mvn clean verify"
+  archive:
+    - Warn before merging destructive deltas
