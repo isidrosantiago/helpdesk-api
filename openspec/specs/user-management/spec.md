@@ -90,7 +90,7 @@ The system MUST reject creating a user whose email, compared case-insensitively 
 - **THEN** the response status is `409`
 
 ### Requirement: New user input validation
-The system MUST reject `POST /users` with `400` and error code `VALIDATION_FAILED`, listing each invalid field, when `name` is blank or longer than 100 characters, `email` is not a valid address or longer than 254 characters, `password` has fewer than 8 characters or takes more than 72 bytes in UTF-8 (BCrypt's input limit), or `role` is missing or unknown.
+The system MUST reject `POST /users` with `400` and error code `VALIDATION_FAILED`, listing each invalid field, when `name` is blank or longer than 100 characters, `email` is not a valid address or longer than 254 characters, `password` is blank, has fewer than 8 characters or takes more than 72 bytes in UTF-8 (BCrypt's input limit), or `role` is missing or unknown.
 
 #### Scenario: Short password
 - **GIVEN** an authenticated ADMIN

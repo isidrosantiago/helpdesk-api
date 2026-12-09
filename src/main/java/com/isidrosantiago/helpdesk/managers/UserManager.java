@@ -114,16 +114,20 @@ public class UserManager {
   /**
    * Reads the target with a row lock, so a concurrent status change waits for this one to commit
    * and then sees its result: two simultaneous deactivations publish the event only once.
+   *
+   * <p>A deactivation also locks the actor's row and requires the actor to be still active, so two
+   * admins deactivating each other at the same time cannot both succeed and leave no active admin.
+   * The two rows are locked in id order, so such a pair waits instead of deadlocking.
    */
   @Transactional
   public User updateStatus(Long actorId, Long targetId, boolean active) {
-    User target =
-        userRepository
-            .findByIdForUpdate(targetId)
-            .orElseThrow(() -> new DomainException(ErrorCode.USER_NOT_FOUND));
     if (!active && actorId.equals(targetId)) {
+      userRepository
+          .findByIdForUpdate(targetId)
+          .orElseThrow(() -> new DomainException(ErrorCode.USER_NOT_FOUND));
       throw new DomainException(ErrorCode.USER_SELF_DEACTIVATION);
     }
+    User target = active ? lockUser(targetId) : lockActiveActorAndTarget(actorId, targetId);
     if (target.isActive() == active) {
       return target;
     }
@@ -134,6 +138,31 @@ public class UserManager {
       events.publishEvent(new UserDeactivatedEvent(targetId, saved.getRole(), actorId));
     }
     return saved;
+  }
+
+  private User lockUser(Long id) {
+    return userRepository
+        .findByIdForUpdate(id)
+        .orElseThrow(() -> new DomainException(ErrorCode.USER_NOT_FOUND));
+  }
+
+  /** Locks the actor and the target in id order; the actor must still exist and be active. */
+  private User lockActiveActorAndTarget(Long actorId, Long targetId) {
+    Optional<User> actor;
+    Optional<User> target;
+    if (actorId < targetId) {
+      actor = userRepository.findByIdForUpdate(actorId);
+      target = userRepository.findByIdForUpdate(targetId);
+    } else {
+      target = userRepository.findByIdForUpdate(targetId);
+      actor = userRepository.findByIdForUpdate(actorId);
+    }
+    if (actor.filter(User::isActive).isEmpty()) {
+      // The actor was deactivated after their token was checked, by a transaction that committed
+      // first: treat them as no longer signed in.
+      throw new DomainException(ErrorCode.AUTH_UNAUTHENTICATED);
+    }
+    return target.orElseThrow(() -> new DomainException(ErrorCode.USER_NOT_FOUND));
   }
 
   @Transactional(readOnly = true)

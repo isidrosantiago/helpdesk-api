@@ -150,6 +150,26 @@ class UserControllerTest {
   }
 
   @Test
+  void aWhitespaceOnlyPasswordIsRejectedBecauseItCouldNeverBeUsedToLogIn() throws Exception {
+    String body =
+        "{\"name\": \"Ana\", \"email\": \"ana@example.com\", \"password\": \"          \","
+            + " \"role\": \"AGENT\"}";
+
+    mockMvc
+        .perform(
+            post("/users")
+                .with(as(Role.ADMIN))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
+        .andExpect(jsonPath("$.errors.length()").value(1))
+        .andExpect(jsonPath("$.errors[0].field").value("password"));
+
+    verify(userService, never()).create(any());
+  }
+
+  @Test
   void aPasswordOver72BytesIsRejectedEvenWhenItHasFewerThan72Characters() throws Exception {
     String body =
         "{\"name\": \"Ana\", \"email\": \"ana@example.com\", \"password\": \""

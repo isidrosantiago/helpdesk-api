@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -24,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
@@ -61,6 +63,10 @@ class UserManagerTest {
         .role(role)
         .active(active)
         .build();
+  }
+
+  private static User activeAdmin() {
+    return user(1L, "admin@example.com", Role.ADMIN, true);
   }
 
   private void assertDomainError(Runnable action, ErrorCode code) {
@@ -204,6 +210,7 @@ class UserManagerTest {
   @Test
   void deactivatingAnActiveUserSavesAndPublishesAnEvent() {
     User target = user(7L, "agent@example.com", Role.AGENT, true);
+    when(repository.findByIdForUpdate(1L)).thenReturn(Optional.of(activeAdmin()));
     when(repository.findByIdForUpdate(7L)).thenReturn(Optional.of(target));
     when(repository.save(target)).thenReturn(target);
 
@@ -231,6 +238,7 @@ class UserManagerTest {
   @Test
   void repeatingTheCurrentStatusIsANoOp() {
     User target = user(7L, "agent@example.com", Role.AGENT, false);
+    when(repository.findByIdForUpdate(1L)).thenReturn(Optional.of(activeAdmin()));
     when(repository.findByIdForUpdate(7L)).thenReturn(Optional.of(target));
 
     User result = manager.updateStatus(1L, 7L, false);
@@ -242,6 +250,7 @@ class UserManagerTest {
 
   @Test
   void updateStatusOfUnknownUserIsNotFound() {
+    when(repository.findByIdForUpdate(1L)).thenReturn(Optional.of(activeAdmin()));
     when(repository.findByIdForUpdate(99L)).thenReturn(Optional.empty());
 
     assertDomainError(() -> manager.updateStatus(1L, 99L, false), ErrorCode.USER_NOT_FOUND);
@@ -250,12 +259,42 @@ class UserManagerTest {
   @Test
   void updateStatusReadsTheUserWithARowLockAndNotThePlainLookup() {
     User target = user(7L, "agent@example.com", Role.AGENT, true);
+    when(repository.findByIdForUpdate(1L)).thenReturn(Optional.of(activeAdmin()));
     when(repository.findByIdForUpdate(7L)).thenReturn(Optional.of(target));
     when(repository.save(target)).thenReturn(target);
 
     manager.updateStatus(1L, 7L, false);
 
     verify(repository, never()).findById(any());
+  }
+
+  @Test
+  void aDeactivationByAnAdminWhoIsNoLongerActiveIsRejected() {
+    User target = user(7L, "admin2@example.com", Role.ADMIN, true);
+    when(repository.findByIdForUpdate(1L))
+        .thenReturn(Optional.of(user(1L, "admin@example.com", Role.ADMIN, false)));
+    when(repository.findByIdForUpdate(7L)).thenReturn(Optional.of(target));
+
+    assertDomainError(() -> manager.updateStatus(1L, 7L, false), ErrorCode.AUTH_UNAUTHENTICATED);
+
+    assertThat(target.isActive()).isTrue();
+    verify(repository, never()).save(any());
+    verifyNoInteractions(events);
+  }
+
+  @Test
+  void aDeactivationLocksTheActorAndTheTargetInIdOrder() {
+    User target = user(7L, "agent@example.com", Role.AGENT, true);
+    when(repository.findByIdForUpdate(9L))
+        .thenReturn(Optional.of(user(9L, "admin2@example.com", Role.ADMIN, true)));
+    when(repository.findByIdForUpdate(7L)).thenReturn(Optional.of(target));
+    when(repository.save(target)).thenReturn(target);
+
+    manager.updateStatus(9L, 7L, false);
+
+    InOrder order = inOrder(repository);
+    order.verify(repository).findByIdForUpdate(7L);
+    order.verify(repository).findByIdForUpdate(9L);
   }
 
   @Test

@@ -1,16 +1,21 @@
 package com.isidrosantiago.helpdesk.managers;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.isidrosantiago.helpdesk.IntegrationTest;
 import com.isidrosantiago.helpdesk.TestSettings;
 import com.isidrosantiago.helpdesk.TestUsers;
 import com.isidrosantiago.helpdesk.entities.Role;
 import com.isidrosantiago.helpdesk.events.UserDeactivatedEvent;
+import com.isidrosantiago.helpdesk.exceptions.DomainException;
+import com.isidrosantiago.helpdesk.exceptions.ErrorCode;
 import com.isidrosantiago.helpdesk.repositories.UserRepository;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -40,6 +45,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 class UserDeactivationConcurrencyIntegrationTest {
 
   private static final String TARGET = "concurrent-target@example.com";
+  private static final String FIRST_ADMIN = "concurrent-admin-1@example.com";
+  private static final String SECOND_ADMIN = "concurrent-admin-2@example.com";
   private static final Duration TIMEOUT = Duration.ofSeconds(30);
 
   @Autowired private UserManager userManager;
@@ -102,6 +109,49 @@ class UserDeactivationConcurrencyIntegrationTest {
     second.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
     assertThat(deactivationEvents).hasValue(1);
     assertThat(userRepository.findById(targetId).orElseThrow().isActive()).isFalse();
+  }
+
+  @Test
+  void twoAdminsDeactivatingEachOtherAtOnceLeaveOneOfThemActive() throws Exception {
+    TestUsers users = new TestUsers(userRepository, passwordEncoder);
+    Long firstAdminId = users.create(FIRST_ADMIN, Role.ADMIN).getId();
+    Long secondAdminId = users.create(SECOND_ADMIN, Role.ADMIN).getId();
+    try {
+      TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+      CountDownLatch firstHasDeactivated = new CountDownLatch(1);
+      CountDownLatch releaseFirst = new CountDownLatch(1);
+
+      Future<?> first =
+          executor.submit(
+              () ->
+                  transaction.executeWithoutResult(
+                      status -> {
+                        userManager.updateStatus(firstAdminId, secondAdminId, false);
+                        firstHasDeactivated.countDown();
+                        await(releaseFirst);
+                      }));
+      await(firstHasDeactivated);
+
+      Future<?> second =
+          executor.submit(
+              () ->
+                  transaction.executeWithoutResult(
+                      status -> userManager.updateStatus(secondAdminId, firstAdminId, false)));
+      awaitFinishedOrBlockedOnALock(second);
+      releaseFirst.countDown();
+
+      first.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+      assertThatThrownBy(() -> second.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS))
+          .isInstanceOf(ExecutionException.class)
+          .cause()
+          .isInstanceOfSatisfying(
+              DomainException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.AUTH_UNAUTHENTICATED));
+      assertThat(userRepository.findById(firstAdminId).orElseThrow().isActive()).isTrue();
+      assertThat(userRepository.findById(secondAdminId).orElseThrow().isActive()).isFalse();
+    } finally {
+      userRepository.deleteAllById(List.of(firstAdminId, secondAdminId));
+    }
   }
 
   private static void await(CountDownLatch latch) {

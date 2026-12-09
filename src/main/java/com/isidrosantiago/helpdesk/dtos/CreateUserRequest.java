@@ -17,7 +17,8 @@ public record CreateUserRequest(
         @Email(message = "{validation.email}")
         @Size(max = AppConstants.Fields.EMAIL_MAX, message = "{validation.size}")
         String email,
-    @NotNull(message = "{validation.required}")
+    // Not blank, as login requires, so every password that can be set can also be used to log in.
+    @NotBlank(message = "{validation.required}")
         @Size(min = AppConstants.Fields.PASSWORD_MIN, message = "{validation.minLength}")
         @MaxUtf8Bytes(AppConstants.Fields.PASSWORD_MAX_BYTES)
         String password,
