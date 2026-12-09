@@ -111,6 +111,19 @@ class UserServiceTest {
   }
 
   @Test
+  void listCapsAHugePageSoTheRowOffsetFitsInAnInt() {
+    when(userManager.findAll(any(), any(), any())).thenReturn(Page.empty());
+
+    userService.list(null, null, Integer.MAX_VALUE, 100);
+
+    ArgumentCaptor<Pageable> pageable = ArgumentCaptor.forClass(Pageable.class);
+    verify(userManager).findAll(any(), any(), pageable.capture());
+    assertThat(pageable.getValue().getOffset()).isLessThanOrEqualTo(Integer.MAX_VALUE);
+    assertThat(pageable.getValue().getOffset() + pageable.getValue().getPageSize())
+        .isLessThanOrEqualTo(Integer.MAX_VALUE);
+  }
+
+  @Test
   void listPassesFiltersAndMapsThePage() {
     Page<User> page =
         new PageImpl<>(

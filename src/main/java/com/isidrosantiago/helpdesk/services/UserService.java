@@ -22,14 +22,19 @@ public class UserService {
         userManager.create(request.name(), request.email(), request.password(), request.role()));
   }
 
-  /** Lists users newest first. A missing page or size uses the default; size is capped at 100. */
+  /**
+   * Lists users newest first. A missing page or size uses the default; size is capped at 100. The
+   * page is capped so its row offset fits in an int, which the JPA query needs; such a page is
+   * empty.
+   */
   public PageResponse<UserResponse> list(Role role, Boolean active, Integer page, Integer size) {
-    int pageNumber = page == null ? AppConstants.Pagination.DEFAULT_PAGE : Math.max(page, 0);
     int pageSize =
         size == null
             ? AppConstants.Pagination.DEFAULT_SIZE
             : Math.max(
                 AppConstants.Pagination.MIN_SIZE, Math.min(size, AppConstants.Pagination.MAX_SIZE));
+    int requestedPage = page == null ? AppConstants.Pagination.DEFAULT_PAGE : Math.max(page, 0);
+    int pageNumber = Math.min(requestedPage, Integer.MAX_VALUE / pageSize - 1);
     return PageResponse.from(
         userManager.findAll(
             role,

@@ -70,7 +70,12 @@ public class AdminBootstrapManager {
                 .role(Role.ADMIN)
                 .active(true)
                 .build());
-    log.info("Bootstrap administrator created: id={}, email={}", admin.getId(), admin.getEmail());
+    log.info("Bootstrap administrator created: id={}", admin.getId());
+  }
+
+  /** Whether an administrator exists now, in a transaction of its own. */
+  public boolean adminExists() {
+    return userRepository.existsByRole(Role.ADMIN);
   }
 
   // An empty ADMIN_NAME in .env binds "", which Spring's ${ADMIN_NAME:default} does not replace.
@@ -95,6 +100,9 @@ public class AdminBootstrapManager {
     int max = (int) attributes.get("max");
     if (max == Integer.MAX_VALUE) {
       return setting + " must have at least " + min + " characters";
+    }
+    if (min == 0) {
+      return setting + " must not be longer than " + max + " characters";
     }
     return setting + " must be between " + min + " and " + max + " characters";
   }

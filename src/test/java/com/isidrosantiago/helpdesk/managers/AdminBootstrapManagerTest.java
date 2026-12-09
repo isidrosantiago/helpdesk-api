@@ -178,7 +178,8 @@ class AdminBootstrapManagerTest {
     assertThatThrownBy(manager::run)
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("ADMIN_EMAIL")
-        .hasMessageContaining("254 characters");
+        .hasMessageContaining("must not be longer than 254 characters")
+        .hasMessageNotContaining("between 0");
     verify(repository, never()).save(any());
   }
 
