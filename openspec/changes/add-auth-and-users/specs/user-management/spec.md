@@ -55,6 +55,11 @@ An `ADMIN` SHALL create users with `POST /users`, providing `name`, `email`, `pa
 - **AND** the body has `email` equal to `ana@example.com`, `role` `AGENT` and `active` `true`
 - **AND** the new user can log in with `S3cretPass`
 
+#### Scenario: Email with surrounding whitespace
+- **GIVEN** an authenticated ADMIN
+- **WHEN** the ADMIN sends `POST /users` with email `"  Pat@Example.com "` and otherwise valid fields
+- **THEN** the response status is `201` and the body has `email` equal to `pat@example.com`
+
 #### Scenario: Non-admin cannot create users
 - **GIVEN** an authenticated AGENT
 - **WHEN** the AGENT sends a valid `POST /users`
@@ -71,7 +76,7 @@ The system MUST reject `POST /users` with `400` and error code `USER_ROLE_NOT_AL
 - **AND** no user is created
 
 ### Requirement: Email addresses are unique
-The system MUST reject creating a user whose email, compared case-insensitively after trimming, already belongs to any user, active or not, with `409` and error code `USER_EMAIL_TAKEN`.
+The system MUST reject creating a user whose email, compared case-insensitively after trimming, already belongs to any user, active or not, with `409` and error code `USER_EMAIL_TAKEN`. Only a violation of the email uniqueness rule MUST be reported that way; any other data failure is an internal error.
 
 #### Scenario: Duplicate email with different case
 - **GIVEN** a user with email `ana@example.com`
@@ -85,12 +90,18 @@ The system MUST reject creating a user whose email, compared case-insensitively 
 - **THEN** the response status is `409`
 
 ### Requirement: New user input validation
-The system MUST reject `POST /users` with `400` and error code `VALIDATION_FAILED`, listing each invalid field, when `name` is blank or longer than 100 characters, `email` is not a valid address or longer than 254 characters, `password` has fewer than 8 or more than 72 characters, or `role` is missing or unknown.
+The system MUST reject `POST /users` with `400` and error code `VALIDATION_FAILED`, listing each invalid field, when `name` is blank or longer than 100 characters, `email` is not a valid address or longer than 254 characters, `password` has fewer than 8 characters or takes more than 72 bytes in UTF-8 (BCrypt's input limit), or `role` is missing or unknown.
 
 #### Scenario: Short password
 - **GIVEN** an authenticated ADMIN
 - **WHEN** the ADMIN sends `POST /users` with a 7-character password
 - **THEN** the response status is `400`
+- **AND** the field errors include `password`
+
+#### Scenario: Password over 72 bytes
+- **GIVEN** an authenticated ADMIN
+- **WHEN** the ADMIN sends `POST /users` with a password of 37 `ñ` characters (74 bytes in UTF-8)
+- **THEN** the response status is `400` and the error code is `VALIDATION_FAILED`
 - **AND** the field errors include `password`
 
 #### Scenario: Invalid email and blank name

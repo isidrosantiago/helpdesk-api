@@ -31,13 +31,14 @@ All under `com.isidrosantiago.helpdesk`:
 |---|---|
 | `controllers` | `AuthController` (`/auth/login`, `/auth/logout`), `UserController` (`/users`) |
 | `services` | `AuthService`, `UserService` (orchestration and entity-to-DTO mapping) |
-| `managers` | `UserManager` (user rules), `TokenManager` (JWT issuing), `AdminBootstrapManager` |
-| `repositories` | `UserRepository` |
+| `managers` | `UserManager` (user rules), `TokenManager` (JWT issuing), `AdminBootstrapManager`, `IssuedToken` (record: token and lifetime) |
+| `repositories` | `UserRepository`, `UserAuthStatus` (projection record of the columns needed to authenticate a request) |
 | `entities` | `User`, `Role` enum |
 | `dtos` | `LoginRequest`, `TokenResponse`, `CreateUserRequest`, `UpdateUserStatusRequest`, `UserResponse`, `PageResponse<T>` |
-| `security` | `SecurityConfig`, `JwtConfig`, `ActiveUserJwtAuthenticationConverter`, `AuthenticatedUser`, `ProblemAuthenticationEntryPoint`, `ProblemAccessDeniedHandler`, `HeaderThenCookieBearerTokenResolver`, `AuthCookieFactory`, `OriginVerificationFilter` |
-| `config` | `JwtProperties`, `AuthCookieProperties`, `CorsProperties`, `AdminBootstrapProperties` (`@ConfigurationProperties`, `@Validated`), `LocaleConfig` |
-| `exceptions` | `DomainException`, `ErrorCode` enum, `GlobalExceptionHandler` (`@RestControllerAdvice`) |
+| `security` | `SecurityConfig`, `ActiveUserJwtAuthenticationConverter`, `AuthenticatedUser`, `ProblemAuthenticationEntryPoint`, `ProblemAccessDeniedHandler`, `ProblemResponseWriter` (writes the error body from filters and entry points), `HeaderThenCookieBearerTokenResolver`, `AuthCookieFactory`, `OriginVerificationFilter`, `OriginNormalizer` (package-private; one definition of "same origin" for CORS and the filter), `AuthenticationUnavailableException` (the token could not be checked because of a system failure, answered with 500 instead of 401) |
+| `config` | `JwtProperties` (`@Validated`), `AuthCookieProperties`, `CorsProperties`, `AdminBootstrapProperties` (all `@ConfigurationProperties`, registered by `PropertiesConfig`; the bootstrap settings are validated by `AdminBootstrapManager` only when an admin is needed), `JwtConfig` (`JwtEncoder`/`JwtDecoder`), `PasswordConfig` (BCrypt `PasswordEncoder`), `ClockConfig` (`Clock` bean), `LocaleConfig`, `AdminBootstrapRunner` (runs `AdminBootstrapManager` at startup) |
+| `validation` | `MaxUtf8Bytes` constraint and `MaxUtf8BytesValidator` (byte-length limit for passwords, matching BCrypt's 72-byte input) |
+| `exceptions` | `DomainException`, `ErrorCode` enum, `GlobalExceptionHandler` (`@RestControllerAdvice`), `ProblemDetailFactory` (builds the localized `ProblemDetail`), `ValidationError` (field and message record) |
 | `events` | `UserDeactivatedEvent` |
 | `constants` | `AppConstants` (claim names, issuer, pagination limits, field lengths, message key prefixes) |
 
@@ -51,14 +52,17 @@ Token claims: `sub` = user id, `role`, `iss`, `iat`, `exp`. No email or name, so
 
 - **Why**: the user asked for the standard resource-server path; it gives tested parsing, signature checks and `WWW-Authenticate` handling for free. A single service both issues and verifies tokens, so a symmetric key is enough.
 - **Alternatives**: a custom `OncePerRequestFilter` with jjwt (more code to own and test, rejected by the user); RS256 with a key pair (only useful when other services verify tokens; adds key management for no gain now).
-- **Secret rules**: `JWT_SECRET` is required, read as UTF-8 bytes, and MUST be at least 32 bytes (256 bits, the HS256 minimum). `JwtProperties` is `@Validated`, so a missing or short secret fails startup. `JWT_EXPIRATION` is a `java.time.Duration` (`spring.security` style values such as `1h`, `30m`), default `1h`.
+- **Secret rules**: `JWT_SECRET` is required, read as UTF-8 bytes, and MUST be at least 32 bytes (256 bits, the HS256 minimum). `JwtProperties` is `@Validated`, so a missing or short secret fails startup. `JWT_EXPIRATION` is a `java.time.Duration` (`spring.security` style values such as `1h`, `30m`), default `1h`, and MUST be at least 1 second: `JwtProperties` validates it, so `0`, a negative value or `500ms` fails startup with a message naming `JWT_EXPIRATION` instead of issuing tokens that are already expired.
 
 ### D2. Per-request active check in the JWT authentication converter
 
 `ActiveUserJwtAuthenticationConverter implements Converter<Jwt, AbstractAuthenticationToken>` is registered with `jwt.jwtAuthenticationConverter(...)`. It reads `sub`, asks `UserManager` for the user's current `role` and `active` status (a projection query by primary key), and:
 
 - throws `InvalidBearerTokenException` if the user is missing or inactive, which the resource-server filter turns into a `401` through the entry point;
-- otherwise returns an authentication whose principal is an `AuthenticatedUser(id, email, role)` record and whose authority is `ROLE_<role>` taken from the database, not from the token.
+- otherwise returns an authentication whose principal is an `AuthenticatedUser(id, email, role)` record and whose authority is `ROLE_<role>` taken from the database, not from the token;
+- if the lookup itself fails (for example the database is down), logs the failure with the user id only (never the token) and throws `AuthenticationUnavailableException`, so the failure is not blamed on the token. It extends `AuthenticationException`, which makes `BearerTokenAuthenticationFilter` call the entry point, and `ProblemAuthenticationEntryPoint` answers `500 INTERNAL_ERROR` (no `WWW-Authenticate`) instead of `401`.
+
+Why not `AuthenticationServiceException`, or letting the exception escape: the bearer-token filter rethrows `AuthenticationServiceException` and any non-authentication exception to the servlet container, whose error dispatch to `/error` requires authentication (see D7) and so answers `401 AUTH_UNAUTHENTICATED`, which would tell the frontend its valid token was rejected during an outage. Permitting `ERROR` dispatches instead would hand the request to Boot's default error body, outside the shared `ProblemDetail` shape, and could not be covered by MockMvc tests.
 
 Controllers then use `@AuthenticationPrincipal AuthenticatedUser user`.
 
@@ -104,6 +108,8 @@ sequenceDiagram
 
 `AuthController.login` (`permitAll`) validates `LoginRequest`, then `AuthService` asks `UserManager.authenticate(email, password)`, which normalizes the email, loads the user, and checks `passwordEncoder.matches`. Unknown email, wrong password and inactive account all raise the same `DomainException(AUTH_INVALID_CREDENTIALS)`. When the email is unknown, the manager still runs one BCrypt comparison against a fixed dummy hash so response time does not reveal whether the account exists. `TokenManager` then issues the token. The controller returns the `TokenResponse` body and adds the `Set-Cookie` header built by `AuthCookieFactory` (D12); setting a header is HTTP work, so it stays in the controller, not the service.
 
+`UserManager.authenticate` and `UserManager.create` are deliberately not `@Transactional`. A BCrypt call takes about 100 ms, and inside a transaction it would hold a pooled database connection that long, so a burst of logins could exhaust the pool. Instead the user is read by one short repository call (its own read-only transaction), the password is compared after that call returns, and `create` hashes the password before the single `saveAndFlush`. The existence check and the save are no longer atomic, but the unique constraint `uk_users_email` already settles that race (`DataIntegrityViolationException` becomes `USER_EMAIL_TAKEN`). `UserManagerTransactionBoundaryIntegrationTest` pins the boundary by checking that the encoder never runs inside an active transaction.
+
 We do not use Spring's `AuthenticationManager`/`DaoAuthenticationProvider` for login: the user lookup and rules already live in `UserManager`, and the resource server, not a `UserDetailsService`, authenticates later requests. Boot's generated in-memory user is disabled by defining our own `SecurityFilterChain` and not exposing a `UserDetailsService`.
 
 ```mermaid
@@ -138,7 +144,7 @@ sequenceDiagram
 
 ### D4. Password hashing
 
-A `PasswordEncoder` bean returns `BCryptPasswordEncoder` (default strength 10). The 72-character upper bound in the password policy matches BCrypt's input limit, so no part of a password is silently ignored.
+A `PasswordEncoder` bean returns `BCryptPasswordEncoder` (default strength 10). The 72-byte (UTF-8) upper bound in the password policy matches BCrypt's input limit, so no part of a password is silently ignored and `encode` never throws for a validated password. BCrypt counts bytes, not characters, so a character limit would let 37 `ñ` (74 bytes) through validation and fail inside `encode` with a 500. The custom constraint `@MaxUtf8Bytes(72)` enforces the byte limit on both the create request and the bootstrap settings; the 8-character minimum stays a `@Size`.
 
 - **Alternative**: `DelegatingPasswordEncoder` (`{bcrypt}` prefixes). Rejected for now because there is a single algorithm and no legacy hashes; switching later only requires re-encoding at the next login.
 
@@ -165,10 +171,10 @@ Case-insensitive uniqueness comes from normalizing in one place (`UserManager.no
 
 ### D6. Error model, exceptions and i18n
 
-- `ErrorCode` enum holds `httpStatus`, `messageKey` and `clientSafe` for each code: `AUTH_INVALID_CREDENTIALS` (401), `AUTH_UNAUTHENTICATED` (401), `AUTH_FORBIDDEN` (403), `AUTH_ORIGIN_NOT_ALLOWED` (403), `VALIDATION_FAILED` (400), `MALFORMED_REQUEST` (400, unreadable JSON or bad parameter type), `USER_ROLE_NOT_ALLOWED` (400), `USER_NOT_FOUND` (404), `USER_EMAIL_TAKEN` (409), `USER_SELF_DEACTIVATION` (409), `INTERNAL_ERROR` (500, not client-safe).
+- `ErrorCode` enum holds `httpStatus`, `messageKey` and `clientSafe` for each code: `AUTH_INVALID_CREDENTIALS` (401), `AUTH_UNAUTHENTICATED` (401), `AUTH_FORBIDDEN` (403), `AUTH_ORIGIN_NOT_ALLOWED` (403), `VALIDATION_FAILED` (400), `MALFORMED_REQUEST` (400, unreadable JSON or bad parameter type), `USER_ROLE_NOT_ALLOWED` (400), `USER_NOT_FOUND` (404), `USER_EMAIL_TAKEN` (409), `USER_SELF_DEACTIVATION` (409), `RESOURCE_NOT_FOUND` (404, unknown path), `METHOD_NOT_ALLOWED` (405), `UNSUPPORTED_MEDIA_TYPE` (415), `REQUEST_REJECTED` (generic client error, 400 by default), `INTERNAL_ERROR` (500, not client-safe). The framework-level codes keep Spring's own 404/405/415 failures from falling into the generic 500 handler. `REQUEST_REJECTED` covers every other Spring `ErrorResponse` with a 4xx status that the advice does not list (for example `406` for an unsupported `Accept` header, or a missing request header): the response keeps the exception's own status, carries a generic localized message (never the exception's text), and is logged at INFO. An `ErrorResponse` with a 5xx status is still an unexpected error.
 - `DomainException extends RuntimeException` carries an `ErrorCode` and optional message arguments. Its client-safe flag comes from the code; when the flag is false the handler logs the details and returns the generic `INTERNAL_ERROR` message.
 - Responses use Spring's `ProblemDetail` (`application/problem+json`) with `status`, `title`, `detail` (the localized message, also exposed as `message`), `instance` (request path), and extension properties `code`, `timestamp` and, for validation, `errors: [{field, message}]`.
-- `GlobalExceptionHandler` (`@RestControllerAdvice`) handles `DomainException`, `MethodArgumentNotValidException`, `HttpMessageNotReadableException`, `MethodArgumentTypeMismatchException`, `AccessDeniedException`/`AuthorizationDeniedException` (thrown by `@PreAuthorize`), `NoResourceFoundException` and a final `Exception` fallback.
+- `GlobalExceptionHandler` (`@RestControllerAdvice`) handles `DomainException`, `MethodArgumentNotValidException`, `HttpMessageNotReadableException`, `MethodArgumentTypeMismatchException`, `AccessDeniedException`/`AuthorizationDeniedException` (thrown by `@PreAuthorize`), `MissingServletRequestParameterException` (as `MALFORMED_REQUEST`), `NoResourceFoundException`, `HttpRequestMethodNotSupportedException`, `HttpMediaTypeNotSupportedException` and a final `Exception` fallback, which maps any other `ErrorResponse` with a 4xx status to `REQUEST_REJECTED` and everything else to `INTERNAL_ERROR`.
 - Errors raised inside the security filter chain never reach the advice, so `ProblemAuthenticationEntryPoint` (401), `ProblemAccessDeniedHandler` (403) and `OriginVerificationFilter` (403 `AUTH_ORIGIN_NOT_ALLOWED`) build the same `ProblemDetail` through a shared `ProblemDetailFactory` used by the advice too. One factory keeps the body identical wherever the error starts.
 - `messages_en.properties` and `messages_es.properties` (with `messages.properties` as the English default) hold one key per error code (`error.<CODE>`) and every Bean Validation message used by the DTOs (`validation.*`). `spring.messages.basename=messages` and `spring.messages.fallback-to-system-locale=false`. `LocaleConfig` defines an `AcceptHeaderLocaleResolver` with supported locales `en`, `es` and default `en`. Boot's validation auto-configuration already interpolates constraint messages through the `MessageSource`.
 
@@ -202,10 +208,10 @@ sequenceDiagram
 
 ### D8. Admin bootstrap
 
-`AdminBootstrapManager` runs from an `ApplicationRunner` (after the context and JPA are ready) in one transaction:
+`AdminBootstrapManager` runs from an `ApplicationRunner` (`AdminBootstrapRunner`, after the context and JPA are ready) in one transaction:
 
 1. If `userRepository.existsByRole(ADMIN)` is true, log at `INFO` that bootstrap was skipped and return. Settings are not validated in this case, so they may be absent.
-2. Otherwise validate `AdminBootstrapProperties` (`helpdesk.bootstrap.admin.email|password|name`, bound from `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`): email valid, password 8-72 characters, same rules as `POST /users`. Failure throws `IllegalStateException` naming the missing or invalid setting, which stops startup.
+2. Otherwise validate `AdminBootstrapProperties` (`helpdesk.bootstrap.admin.email|password|name`, bound from `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`): email valid, password at least 8 characters and at most 72 bytes in UTF-8, same rules as `POST /users`. Failure throws `IllegalStateException` naming the missing or invalid setting, which stops startup.
 3. If the normalized email belongs to a non-admin user, fail startup (do not silently promote).
 4. Create the active `ADMIN` (password hashed) and log `INFO` with the id and email, never the password.
 
@@ -307,6 +313,7 @@ Login returns the token in the body and sets it as cookie `helpdesk_token`. `Hea
 
 1. If an `Authorization` header is present, delegate to Spring's `DefaultBearerTokenResolver` (which rejects a malformed `Bearer` value with `InvalidBearerTokenException`) and return its result. A bad header never falls back to the cookie, so a caller can't send a deliberately broken header to switch identities.
 2. Otherwise return the `helpdesk_token` cookie's value, or `null` when there is none (the entry point then answers `401`).
+3. `SecurityConfig` wraps the resolver so that it returns `null` for `POST /auth/login` and `POST /auth/logout`. The resource-server filter validates any token it finds even on `permitAll` paths, so without this an expired cookie would make login and logout fail with `401` (the spec requires logout to succeed with an expired token, and login must work for a user whose cookie has expired).
 
 `AuthCookieFactory` builds both cookies with Spring's `ResponseCookie`: login uses `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age` = token lifetime, `Secure` from `AuthCookieProperties.secure`, and `Domain` only when configured. Logout produces the same cookie with an empty value and `Max-Age=0`, because the browser only deletes a cookie when name, path and domain match.
 
@@ -346,7 +353,9 @@ Because the browser attaches the cookie automatically, cookie authentication nee
 
 ### D14. CORS
 
-`SecurityConfig` exposes a `CorsConfigurationSource` built from `CorsProperties`: the exact `allowedOrigins` (no wildcard and no patterns, because credentials are allowed), `allowCredentials(true)`, methods `GET, POST, PATCH, PUT, DELETE, OPTIONS`, request headers `Authorization, Content-Type, Accept-Language`, exposed header `Location`, and `maxAge` 1 hour for preflight caching. An empty list (the default) allows no cross-origin browser access: only same-origin pages and non-browser clients can call the API, which is a safe default for a forgotten setting. The frontend must call the API with `fetch(url, { credentials: 'include' })`.
+`SecurityConfig` exposes a `CorsConfigurationSource` built from `CorsProperties`: the exact `allowedOrigins` (no wildcard and no patterns, because credentials are allowed), `allowCredentials(true)`, methods `GET, POST, PATCH, PUT, DELETE, OPTIONS`, request headers `Authorization, Content-Type, Accept-Language`, exposed header `Location`, and `maxAge` 1 hour for preflight caching. An empty list (the default) allows no browser to make state-changing calls: browsers send `Origin` on same-origin `POST`/`PATCH` as well (D13), so with an empty list only non-browser clients can make them, and the frontend origin must be listed even when it is served from the same host. That is a safe default for a forgotten setting. The frontend must call the API with `fetch(url, { credentials: 'include' })`.
+
+Origins are compared the way Spring's `CorsConfiguration` compares them: trimmed, one trailing slash ignored, case ignored. `OriginNormalizer` is the single implementation of that rule; it normalizes the configured list for both the `CorsConfiguration` and `OriginVerificationFilter`, and the incoming `Origin` header in the filter, so the preflight check and the `403 AUTH_ORIGIN_NOT_ALLOWED` check cannot disagree (for example `CORS_ALLOWED_ORIGINS=https://App.Example.com/` allows `https://app.example.com`). Blank entries are dropped.
 
 - **Alternative**: `allowedOriginPatterns` (for example `https://*.example.com`). Rejected because a pattern combined with credentials trusts every current and future subdomain.
 
@@ -379,7 +388,7 @@ Tests: test-only values for the JWT secret and admin credentials are supplied th
 Defaults chosen where the user did not decide. Each can be changed before implementation by updating the specs and this design.
 
 1. **Login identifier**: email, trimmed and lower-cased, unique across active and inactive users.
-2. **Password policy**: 8 to 72 characters, no composition rules (72 is the BCrypt limit). The same policy applies to the bootstrap admin password.
+2. **Password policy**: at least 8 characters and at most 72 bytes in UTF-8, no composition rules (72 bytes is the BCrypt limit). The same policy applies to the bootstrap admin password.
 3. **User fields**: `id` (`bigint` identity, not UUID), `name` (1-100 characters), `email` (max 254), `role`, `active`, `createdAt`, `updatedAt`. No other profile fields.
 4. **Admins cannot create ADMIN users** through the API (`400 USER_ROLE_NOT_ALLOWED`). The only admin creation path is the bootstrap.
 5. **Admins cannot deactivate themselves** (`409 USER_SELF_DEACTIVATION`). An ADMIN may deactivate another ADMIN (only possible if extra admins were added outside the API).
@@ -392,7 +401,7 @@ Defaults chosen where the user did not decide. Each can be changed before implem
 12. **Status codes**: `401` for missing, invalid, expired or deactivated-user tokens and for failed logins (one generic code for unknown email, wrong password and deactivated account); `403` for a valid user with the wrong role and for a state-changing request from a disallowed `Origin`; `400` for validation, malformed JSON and the ADMIN-role request; `404` for unknown users; `409` for duplicate email and self-deactivation; `500` with a generic message for unexpected errors. Unknown paths return `401` without a token and `404` with one.
 13. **Error body**: RFC 9457 `ProblemDetail` (`application/problem+json`) with extra `code`, `message`, `timestamp` and `errors` fields.
 14. **Language**: chosen from `Accept-Language`; supported `en` and `es`, default `en`.
-15. **Bootstrap**: runs only when no ADMIN (active or not) exists; requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` then and fails startup if they are missing, invalid, or the email belongs to a non-admin; optional `ADMIN_NAME` defaults to `Administrator`; existing admins are never modified.
+15. **Bootstrap**: runs only when no ADMIN (active or not) exists; requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` then and fails startup if they are missing, invalid, or the email belongs to a non-admin; optional `ADMIN_NAME` defaults to `Administrator` (also when it is set but blank, such as `ADMIN_NAME=` in `.env`, which the property placeholder default does not cover); existing admins are never modified.
 16. **Deactivation hook**: a `UserDeactivatedEvent` published synchronously inside the deactivation transaction, only on an active-to-inactive transition.
 17. **Table name** `users`, with `password_hash` as the password column.
 18. **Auth cookie**: named `helpdesk_token`, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age` = token lifetime, `Secure` by default (`AUTH_COOKIE_SECURE`), host-only unless `AUTH_COOKIE_DOMAIN` is set.

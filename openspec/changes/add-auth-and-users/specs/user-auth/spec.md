@@ -70,7 +70,7 @@ The system MUST reject a login request with `400` and error code `VALIDATION_FAI
 - **AND** the error code is `VALIDATION_FAILED` and the field errors include `password`
 
 ### Requirement: Access tokens are signed and expire
-Access tokens SHALL be signed by the server, identify the user, and expire after a configurable lifetime (default one hour). The system MUST reject with `401` any token that is missing, malformed, has an invalid signature, or is expired.
+Access tokens SHALL be signed by the server, identify the user, and expire after a configurable lifetime (default one hour, at least one second). The system MUST reject with `401` any token that is missing, malformed, has an invalid signature, or is expired.
 
 #### Scenario: Expired token
 - **GIVEN** an access token whose expiration time has passed
@@ -82,6 +82,11 @@ Access tokens SHALL be signed by the server, identify the user, and expire after
 - **GIVEN** a valid access token whose payload has been modified after signing
 - **WHEN** a client calls `GET /users/me` with that token
 - **THEN** the response status is `401`
+
+#### Scenario: Lifetime below one second
+- **GIVEN** the token lifetime is configured as `0`, a negative value or `500ms`
+- **WHEN** the application starts
+- **THEN** startup fails with an error naming `JWT_EXPIRATION`
 
 #### Scenario: Configured lifetime is reported
 - **GIVEN** the token lifetime is configured as 30 minutes
@@ -169,7 +174,7 @@ The system SHALL answer CORS requests only for the exact origins in its configur
 - **THEN** the response has no `Access-Control-Allow-Origin` header
 
 ### Requirement: State-changing requests from untrusted origins are rejected
-The system MUST reject every `POST`, `PUT`, `PATCH` and `DELETE` request, login and logout included, whose `Origin` header is present and not in the allowed-origins list, with `403` and error code `AUTH_ORIGIN_NOT_ALLOWED`, before authentication or business logic runs. Requests without an `Origin` header MUST NOT be rejected by this check. `GET`, `HEAD` and `OPTIONS` requests MUST NOT change server state.
+The system MUST reject every `POST`, `PUT`, `PATCH` and `DELETE` request, login and logout included, whose `Origin` header is present and not in the allowed-origins list, with `403` and error code `AUTH_ORIGIN_NOT_ALLOWED`, before authentication or business logic runs. Origins MUST be compared ignoring letter case and a trailing slash. Requests without an `Origin` header MUST NOT be rejected by this check. `GET`, `HEAD` and `OPTIONS` requests MUST NOT change server state.
 
 #### Scenario: Forged cross-site request
 - **GIVEN** an ADMIN's browser holding a valid `helpdesk_token` cookie
@@ -184,13 +189,18 @@ The system MUST reject every `POST`, `PUT`, `PATCH` and `DELETE` request, login 
 - **WHEN** a browser sends `POST /auth/login` with valid credentials and `Origin: https://app.example.com`
 - **THEN** the response status is `200`
 
+#### Scenario: Allowed origin configured with a trailing slash or different case
+- **GIVEN** the allowed origins are `https://App.Example.com/`
+- **WHEN** a browser sends `POST /auth/login` with valid credentials and `Origin: https://app.example.com`
+- **THEN** the response status is `200`
+
 #### Scenario: Request without an Origin header
 - **GIVEN** an ADMIN's valid token
 - **WHEN** a non-browser client sends `PATCH /users/7` with `Authorization: Bearer <token>` and no `Origin` header
 - **THEN** the request is not rejected by the origin check
 
 ### Requirement: Deactivated or removed accounts lose access immediately
-On every authenticated request the system MUST confirm that the token's user still exists and is active. If not, the request MUST be rejected with `401` and error code `AUTH_UNAUTHENTICATED`, even when the token is otherwise valid and unexpired.
+On every authenticated request the system MUST confirm that the token's user still exists and is active. If not, the request MUST be rejected with `401` and error code `AUTH_UNAUTHENTICATED`, even when the token is otherwise valid and unexpired. If that check cannot be made because of a system failure, the response MUST be `500` with error code `INTERNAL_ERROR`, never `401`.
 
 #### Scenario: Token of a user deactivated after login
 - **GIVEN** an AGENT who logged in and holds an unexpired token
@@ -198,6 +208,12 @@ On every authenticated request the system MUST confirm that the token's user sti
 - **WHEN** the AGENT calls `GET /users/me` with the earlier token
 - **THEN** the response status is `401`
 - **AND** the error code is `AUTH_UNAUTHENTICATED`
+
+#### Scenario: Database failure during the account check
+- **GIVEN** a valid unexpired token and a database that fails the account lookup
+- **WHEN** the client calls `GET /users/me` with that token
+- **THEN** the response status is `500` and the error code is `INTERNAL_ERROR`
+- **AND** the token value is not written to logs
 
 #### Scenario: Token works again after reactivation
 - **GIVEN** a user whose unexpired token was rejected because the account was deactivated
@@ -230,6 +246,12 @@ Every error response SHALL be a JSON problem document containing at least `statu
 - **WHEN** a client calls `GET /users/me` without a token and with `Accept-Language: es`
 - **THEN** the response status is `401`
 - **AND** the `message` is the Spanish translation for `AUTH_UNAUTHENTICATED`
+
+#### Scenario: Client error classified by the framework
+- **GIVEN** a request the framework itself rejects, such as `GET /users/me` with `Accept: application/xml`
+- **WHEN** the error reaches the client
+- **THEN** the response status is the framework's own `4xx` status (here `406`) with error code `REQUEST_REJECTED` and a generic localized message
+- **AND** it is not logged as an error
 
 #### Scenario: Unexpected server error
 - **GIVEN** an unexpected internal failure while handling a request
